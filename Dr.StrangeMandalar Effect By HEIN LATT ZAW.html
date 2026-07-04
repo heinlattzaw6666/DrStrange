@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sling Ring — Mystic Mandala</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box }
+  html, body { background: #000; }
+  body {
+    overflow: hidden;
+    font-family: 'Cinzel', 'Segoe UI', system-ui, serif;
+    color: #ffe8c2;
+  }
+  canvas, video {
+    position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+  }
+  video {
+    z-index: 1; opacity: 0.55; object-fit: cover; transform: scaleX(-1);
+    filter: saturate(0.7) contrast(1.05) brightness(0.9);
+    background: #000;
+  }
+  #fx { z-index: 2 }
+
+  #panel {
+    position: fixed; top: 24px; left: 50%; transform: translateX(-50%);
+    z-index: 10; display: flex; gap: 10px; pointer-events: none;
+  }
+  #panel .tag {
+    padding: 6px 16px; font-size: 12px; letter-spacing: 2px; text-transform: uppercase;
+    border-radius: 3px; background: rgba(30, 15, 0, 0.55);
+    border: 1px solid rgba(255, 180, 60, 0.25); backdrop-filter: blur(8px);
+    color: rgba(255, 220, 160, 0.55); transition: all 0.4s;
+  }
+  #panel .tag.live {
+    color: #ffe0a0; border-color: #ffb020;
+    box-shadow: 0 0 16px rgba(255, 176, 32, 0.4);
+    background: rgba(60, 30, 0, 0.5);
+  }
+
+  #intro {
+    position: fixed; top: 42%; left: 50%; transform: translate(-50%, -50%);
+    z-index: 10; text-align: center; pointer-events: none; transition: opacity 1.2s;
+  }
+  #intro h1 {
+    font-size: 22px; letter-spacing: 8px; font-weight: 400;
+    text-shadow: 0 0 24px rgba(255, 180, 60, 0.6);
+  }
+  #intro p { margin-top: 10px; font-size: 12px; letter-spacing: 2px; opacity: 0.55; line-height: 1.8 }
+  #intro.hide { opacity: 0 }
+
+  #enter {
+    position: fixed; top: 64%; left: 50%; transform: translate(-50%, -50%);
+    z-index: 20; padding: 14px 36px; font-size: 14px; letter-spacing: 4px;
+    text-transform: uppercase; font-family: inherit;
+    background: rgba(60, 35, 0, 0.25); color: #ffc060;
+    border: 1px solid #ffb020; border-radius: 2px; cursor: pointer;
+    backdrop-filter: blur(10px); transition: all 0.3s;
+  }
+  #enter:hover { background: rgba(90, 55, 0, 0.4); box-shadow: 0 0 26px rgba(255,176,32,0.5) }
+
+  .meta {
+    position: fixed; bottom: 12px; right: 16px; z-index: 10;
+    font-size: 10px; letter-spacing: 1px; opacity: 0.4;
+  }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
+</head>
+
+<body>
+<video id="cam" autoplay playsinline></video>
+<canvas id="fx"></canvas>
+
+<div id="panel">
+  <span class="tag" id="tagHand">Hand Trace</span>
+  <span class="tag" id="tagMandala">Mandala</span>
+  <span class="tag" id="tagBlast">Portal Blast</span>
+  <span class="tag" id="tagDraw">Sling Trace</span>
+</div>
+<div id="intro">
+  <h1>SLING RING</h1>
+  <p>ဝါးဟန့်ဖွင့်ပြီး ရှေ့ကို တွန်းလိုက်ပါ — မန္တာန်စက်ဝိုင်း ပေါ်လာမည်<br>
+  လက်ညှိုးတစ်ချောင်းထိုးပြီး ရေးပါ · လက်ညှိုးနှစ်ဖက်ထိုးပြီး တွဲရေးပါ</p>
+</div>
+<div class="meta" id="meta"></div>
+<button id="enter">Open The Portal</button>
+
+<script>
+const Hands = window.Hands, Camera = window.Camera;
+const canvas = document.getElementById('fx'), ctx = canvas.getContext('2d');
+const cam = document.getElementById('cam');
+const meta = document.getElementById('meta');
+
+function fit() { canvas.width = innerWidth; canvas.height = innerHeight; }
+fit(); addEventListener('resize', fit);
+
+const flip = (p) => ({ x: (1 - p.x) * canvas.width, y: p.y * canvas.height });
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function fingerExtended(lm) {
+  const tips = [8, 12, 16, 20], mids = [6, 10, 14, 18];
+  const wrist = lm[0];
+  return tips.map((t, i) => dist(lm[t], wrist) > dist(lm[mids[i]], wrist) * 1.05);
+}
+
+function classify(lm) {
+  const ext = fingerExtended(lm);
+  const allExtended = ext.every(e => e);
+  const indexOnly = ext[0] && !ext[1] && !ext[2] && !ext[3];
+  return { allExtended, indexOnly, ext };
+}
+
+// hand depth proxy: palm size in image (bigger palm = closer to camera)
+function palmSpan(lm) {
+  return dist(lm[0], lm[9]) + dist(lm[5], lm[17]);
+}
+
+// ───────────────────────── State ─────────────────────────
+let handsData = []; // raw landmark arrays from mediapipe
+let mandalas = []; // { x, y, radius, targetRadius, angleA, angleB, birth, blastVel, blastAlpha }
+let traces = { left: [], right: [] }; // fingertip trail points keyed by hand slot
+let sparks = [];
+
+const GOLD = [255, 176, 32];
+const GOLD_LIGHT = [255, 224, 160];
+
+class TrailPoint {
+  constructor(x, y) { this.x = x; this.y = y; this.born = performance.now(); this.life = 900; }
+  get alpha() { return Math.max(0, 1 - (performance.now() - this.born) / this.life); }
+  get alive() { return this.alpha > 0; }
+}
+
+class Spark {
+  constructor(x, y) {
+    const a = Math.random() * Math.PI * 2, sp = Math.random() * 3 + 1;
+    this.x = x; this.y = y; this.vx = Math.cos(a) * sp; this.vy = Math.sin(a) * sp;
+    this.life = 1; this.decay = 0.02 + Math.random() * 0.02; this.size = Math.random() * 2 + 0.8;
+  }
+  step() { this.x += this.vx; this.y += this.vy; this.vy += 0.05; this.life -= this.decay; }
+  get alive() { return this.life > 0; }
+}
+
+// ───────────────────────── 3D inward-drawn dust particles ─────────────────────────
+// Ghostly fine motes drifting toward each mandala's center, giving a subtle
+// "being pulled into the portal" depth effect. Kept very low opacity so the
+// person behind stays clearly visible.
+class DustMote {
+  constructor(mandala) {
+    this.mandala = mandala;
+    const a = Math.random() * Math.PI * 2;
+    const startR = mandala.radius * (1.4 + Math.random() * 1.8);
+    this.angle = a;
+    this.r = startR;
+    this.z = 1; // 1 = far, 0 = at the portal (used to scale size/speed for a 3D feel)
+    this.speed = 0.006 + Math.random() * 0.01;
+    this.size = 0.6 + Math.random() * 1.4;
+    this.wobble = Math.random() * Math.PI * 2;
+    this.life = 1;
+  }
+  step() {
+    // spiral inward, accelerating slightly as it nears the core (fake depth/perspective)
+    this.z = Math.max(0, this.r / (this.mandala.radius * 3.2 + 0.001));
+    const pull = 0.4 + (1 - this.z) * 1.6;
+    this.r -= this.speed * pull * (this.mandala.radius * 0.02 + 1);
+    this.angle += 0.004 + (1 - this.z) * 0.01;
+    if (this.r < this.mandala.radius * 0.08 || this.r <= 0) this.life = 0;
+  }
+  get alive() { return this.life > 0 && this.r > 0; }
+}
+
+let dustPool = []; // shared across all active mandalas
+
+function updateDust(now) {
+  for (const m of mandalas) {
+    if (m.radius < 8) continue;
+    const wanted = Math.min(26, Math.floor(m.radius / 9));
+    const current = dustPool.filter(d => d.mandala === m).length;
+    for (let i = current; i < wanted; i++) dustPool.push(new DustMote(m));
+  }
+  for (const d of dustPool) d.step();
+  dustPool = dustPool.filter(d => d.alive && mandalas.includes(d.mandala));
+}
+
+function drawDust() {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const d of dustPool) {
+    const m = d.mandala;
+    const px = m.x + Math.cos(d.angle) * d.r;
+    const py = m.y + Math.sin(d.angle) * d.r;
+    // depth-based scale + fade: motes shrink and dim as they approach the core,
+    // like they're receding into the portal rather than just sliding to a point
+    const depthScale = 0.35 + d.z * 0.9;
+    const alpha = (0.10 + d.z * 0.12) * Math.min(1, m.radius / 60);
+    ctx.beginPath();
+    ctx.arc(px, py, d.size * depthScale, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,205,120,${alpha})`;
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// ───────────────────────── Palm-push mandala tracking ─────────────────────────
+let palmHistory = []; // per-hand smoothed span for push detection
+
+// ───────────────────────── Palm-clap stacked mandala burst ─────────────────────────
+// Spawns several identical-size mandalas stacked at the same point, each spinning
+// at its own offset speed, so they read as layered rotating rings rather than
+// scattered random-sized copies.
+function spawnMandalaBurst(cx, cy, now, baseRadius) {
+  const count = 4;
+  for (let i = 0; i < count; i++) {
+    const bm = {
+      x: cx, y: cy,
+      radius: 0,
+      targetRadius: baseRadius,
+      angleA: (Math.PI * 2 / count) * i,
+      angleB: -(Math.PI * 2 / count) * i,
+      spinA: 0.012 * (1 + i * 0.4),
+      spinB: -0.008 * (1 + i * 0.3),
+      born: now,
+      blastAlpha: 0,
+      dead: false,
+      burst: true,
+      holdT: 0
+    };
+    mandalas.push(bm);
+  }
+  for (let k = 0; k < 30; k++) sparks.push(new Spark(cx, cy));
+}
+
+let clapCooldown = 0;
+let screenShake = 0;
+
+let prevSeenSlots = new Set();
+
+function updateMandala(hands, now) {
+  let anyOpen = false;
+  const seenSlots = new Set();
+  const openPalms = [];
+  let lastSpan = 0.2;
+
+  hands.forEach((lm, i) => {
+    const g = classify(lm);
+    if (!g.allExtended) return;
+    anyOpen = true;
+    seenSlots.add(i);
+    const palm = flip(lm[9]);
+    openPalms.push(palm);
+    const span = palmSpan(lm);
+    lastSpan = span;
+
+    if (!palmHistory[i]) palmHistory[i] = { span, vel: 0, mandala: null };
+    const hist = palmHistory[i];
+    const rawVel = span - hist.span;
+    hist.vel = hist.vel * 0.7 + rawVel * 0.3; // smoothed push velocity
+    hist.span = span;
+
+    // Respawn mandala whenever missing, decayed away, or this slot just
+    // re-opened after being closed/absent on the previous frame — guarantees
+    // a fresh mandala appears every single time the palm opens.
+    const justReopened = !prevSeenSlots.has(i);
+    if (!hist.mandala || hist.mandala.dead || justReopened) {
+      hist.mandala = { x: palm.x, y: palm.y, radius: 0, targetRadius: 90, angleA: 0, angleB: 0, born: now, blastAlpha: 0, dead: false };
+      mandalas.push(hist.mandala);
+    }
+    const m = hist.mandala;
+    m.x += (palm.x - m.x) * 0.25;
+    m.y += (palm.y - m.y) * 0.25;
+
+    // Continuous size mapping: bigger palm (closer to camera) = bigger mandala
+    // palmSpan is in normalized landmark units, typically ~0.12 (far/small hand)
+    // to ~0.45 (very close/large hand)
+    const sizeT = Math.min(1, Math.max(0, (span - 0.12) / 0.33));
+    m.targetRadius = 140 + sizeT * 260;
+
+    // Pushing forward = span growing quickly => trigger blast
+    if (hist.vel > 1.2 && now - (m.lastBlast || 0) > 260) {
+      m.lastBlast = now;
+      m.blastAlpha = 1;
+      m.blastVel = 4 + Math.min(hist.vel, 20) * 0.6;
+      for (let k = 0; k < 14; k++) sparks.push(new Spark(m.x, m.y));
+    }
+  });
+
+  // Palm clap: two open palms overlapping/very close => stack several identical
+  // same-size mandalas at that point, all continuously spinning
+  if (openPalms.length === 2) {
+    const d = dist(openPalms[0], openPalms[1]);
+    if (d < 70 && now - clapCooldown > 700) {
+      clapCooldown = now;
+      const cx = (openPalms[0].x + openPalms[1].x) / 2;
+      const cy = (openPalms[0].y + openPalms[1].y) / 2;
+      const sizeT = Math.min(1, Math.max(0, (lastSpan - 0.12) / 0.33));
+      const baseRadius = 140 + sizeT * 260;
+      spawnMandalaBurst(cx, cy, now, baseRadius);
+    }
+  }
+
+  // Decay mandalas whose hand slot is no longer open this frame. We disown the
+  // mandala from palmHistory right away (so the next palm-open always spawns a
+  // brand new one) while letting this instance keep fading out visually.
+  for (let i = 0; i < palmHistory.length; i++) {
+    if (!seenSlots.has(i) && palmHistory[i] && palmHistory[i].mandala) {
+      palmHistory[i].mandala.targetRadius = 0;
+      palmHistory[i].mandala = null;
+    }
+  }
+
+  // Two open palms spreading apart AND pushing toward the camera while stacked
+  // burst mandalas exist => trigger an outward explosion with a vibration shake
+  if (openPalms.length === 2 && mandalas.some(m => m.burst && !m.exploding)) {
+    const spreadD = dist(openPalms[0], openPalms[1]);
+    const avgVel = hands.reduce((s, lm, i) => {
+      const hist = palmHistory[i];
+      return classify(lm).allExtended && hist ? s + hist.vel : s;
+    }, 0) / Math.max(1, hands.length);
+    if (spreadD > 220 && avgVel > 1.0) {
+      for (const m of mandalas) {
+        if (m.burst && !m.exploding) {
+          m.exploding = true;
+          m.explodeT = 0;
+          const a = Math.random() * Math.PI * 2;
+          m.explodeVx = Math.cos(a) * (6 + Math.random() * 6);
+          m.explodeVy = Math.sin(a) * (6 + Math.random() * 6);
+        }
+      }
+      screenShake = 1;
+      for (let k = 0; k < 40; k++) sparks.push(new Spark((openPalms[0].x + openPalms[1].x) / 2, (openPalms[0].y + openPalms[1].y) / 2));
+    }
+  }
+
+  for (const m of mandalas) {
+    if (m.burst) {
+      // stay stacked at the clap point, each ring spins at its own offset speed
+      m.angleA += m.spinA;
+      m.angleB += m.spinB;
+      if (m.radius < m.targetRadius) {
+        m.radius += (m.targetRadius - m.radius) * 0.18;
+      }
+      if (m.exploding) {
+        // fly outward with vibration jitter, spinning faster, then fade
+        m.explodeT += 1 / 60;
+        m.x += m.explodeVx + (Math.random() - 0.5) * 6;
+        m.y += m.explodeVy + (Math.random() - 0.5) * 6;
+        m.explodeVx *= 0.94; m.explodeVy *= 0.94;
+        m.angleA += m.spinA * 3;
+        m.angleB += m.spinB * 3;
+        m.targetRadius *= 0.985;
+        if (m.explodeT > 1.4) {
+          m.radius *= 0.88;
+          if (m.radius < 1) m.dead = true;
+        }
+        continue;
+      }
+      m.holdT += 1 / 60;
+      // fade out only after holding a while, so they read as lingering layered rings
+      if (m.holdT > 4) {
+        m.targetRadius = 0;
+        m.radius += (m.targetRadius - m.radius) * 0.06;
+        if (m.radius < 1) m.dead = true;
+      }
+      continue;
+    }
+    m.radius += (m.targetRadius - m.radius) * 0.18;
+    m.angleA += 0.012;
+    m.angleB -= 0.008;
+    if (m.blastAlpha > 0) {
+      m.blastRadius = (m.blastRadius || m.radius) + (m.blastVel || 6);
+      m.blastAlpha -= 0.02;
+    }
+    if (m.targetRadius === 0 && m.radius < 1.5) m.dead = true;
+  }
+  mandalas = mandalas.filter(m => !m.dead && (m.radius > 1 || m.blastAlpha > 0));
+
+  prevSeenSlots = seenSlots;
+
+  setTag('tagMandala', anyOpen);
+  setTag('tagBlast', mandalas.some(m => m.blastAlpha > 0.05));
+
+  for (let i = sparks.length - 1; i >= 0; i--) {
+    sparks[i].step();
+    if (!sparks[i].alive) sparks.splice(i, 1);
+  }
+}
+
+// ───────────────────────── Drawing trails (index finger) ─────────────────────────
+const RED = [255, 40, 30];
+const RED_LIGHT = [255, 140, 110];
+let redStreaks = []; // extra dense red trail segments spawned when both index fingers move together
+let prevBothIndexTips = null;
+
+function updateTraces(hands) {
+  const slots = ['left', 'right'];
+  let anyDraw = false;
+  const indexTips = [];
+
+  hands.forEach((lm, i) => {
+    const g = classify(lm);
+    const key = slots[i] || 'left';
+    if (g.indexOnly) {
+      const tip = flip(lm[8]);
+      traces[key].push(new TrailPoint(tip.x, tip.y));
+      anyDraw = true;
+      indexTips.push(tip);
+    }
+  });
+  for (const key of slots) {
+    for (let i = traces[key].length - 1; i >= 0; i--) {
+      if (!traces[key][i].alive) traces[key].splice(i, 1);
+    }
+  }
+
+  // Both hands doing index-only at once: spawn a burst of extra red streak
+  // lines radiating from each fingertip, following their motion
+  if (indexTips.length === 2) {
+    for (const tip of indexTips) {
+      const prevPair = prevBothIndexTips;
+      let dx = 0, dy = 0;
+      if (prevPair) {
+        const nearest = dist(tip, prevPair[0]) < dist(tip, prevPair[1]) ? prevPair[0] : prevPair[1];
+        dx = tip.x - nearest.x; dy = tip.y - nearest.y;
+      }
+      const moveMag = Math.hypot(dx, dy);
+      const streakCount = 5 + Math.min(6, Math.floor(moveMag / 4));
+      for (let k = 0; k < streakCount; k++) {
+        const spread = (Math.random() - 0.5) * 60;
+        const perpX = -dy, perpY = dx;
+        const perpLen = Math.hypot(perpX, perpY) || 1;
+        const ox = (perpX / perpLen) * spread;
+        const oy = (perpY / perpLen) * spread;
+        const len = 20 + Math.random() * 50;
+        const dirX = dx || (Math.random() - 0.5), dirY = dy || (Math.random() - 0.5);
+        const dirLen = Math.hypot(dirX, dirY) || 1;
+        redStreaks.push({
+          x1: tip.x + ox, y1: tip.y + oy,
+          x2: tip.x + ox - (dirX / dirLen) * len, y2: tip.y + oy - (dirY / dirLen) * len,
+          life: 1, decay: 0.03 + Math.random() * 0.04
+        });
+      }
+    }
+    prevBothIndexTips = indexTips;
+  } else {
+    prevBothIndexTips = null;
+  }
+
+  for (let i = redStreaks.length - 1; i >= 0; i--) {
+    redStreaks[i].life -= redStreaks[i].decay;
+    if (redStreaks[i].life <= 0) redStreaks.splice(i, 1);
+  }
+
+  setTag('tagDraw', anyDraw);
+}
+
+function drawRedStreaks() {
+  if (redStreaks.length === 0) return;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+  for (const s of redStreaks) {
+    ctx.beginPath();
+    ctx.moveTo(s.x1, s.y1); ctx.lineTo(s.x2, s.y2);
+    ctx.strokeStyle = `rgba(${RED_LIGHT[0]},${RED_LIGHT[1]},${RED_LIGHT[2]},${s.life * 0.9})`;
+    ctx.lineWidth = 1.2;
+    ctx.shadowColor = `rgba(${RED[0]},${RED[1]},${RED[2]},0.8)`;
+    ctx.shadowBlur = 10;
+    ctx.stroke();
+  }
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+function catmull(p0, p1, p2, p3, t) {
+  const t2 = t * t, t3 = t2 * t;
+  return {
+    x: 0.5 * ((2 * p1.x) + (-p0.x + p2.x) * t + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+    y: 0.5 * ((2 * p1.y) + (-p0.y + p2.y) * t + (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 + (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3)
+  };
+}
+
+function drawTraceSet(points) {
+  if (points.length < 3) return;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const layers = [
+    { c: GOLD, aMul: 0.18, w: 16 },
+    { c: GOLD, aMul: 0.4, w: 6 },
+    { c: GOLD_LIGHT, aMul: 0.9, w: 2 }
+  ];
+  for (const L of layers) {
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < points.length - 1; i++) {
+      const p0 = points[Math.max(i - 1, 0)];
+      const p1 = points[i];
+      const p2 = points[Math.min(i + 1, points.length - 1)];
+      const p3 = points[Math.min(i + 2, points.length - 1)];
+      const a = Math.min(p1.alpha, p2.alpha);
+      if (a <= 0) { started = false; continue; }
+      for (let s = 0; s <= 6; s++) {
+        const pt = catmull(p0, p1, p2, p3, s / 6);
+        if (!started) { ctx.moveTo(pt.x, pt.y); started = true; }
+        else ctx.lineTo(pt.x, pt.y);
+      }
+    }
+    const avgA = points.reduce((s, p) => s + p.alpha, 0) / points.length;
+    ctx.strokeStyle = `rgba(${L.c[0]},${L.c[1]},${L.c[2]},${avgA * L.aMul})`;
+    ctx.lineWidth = L.w;
+    ctx.shadowColor = 'rgba(255,176,32,0.5)'; ctx.shadowBlur = 8;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+}
+
+function drawTraces() {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  drawTraceSet(traces.left);
+  drawTraceSet(traces.right);
+  ctx.restore();
+}
+
+// ───────────────────────── Mandala drawing (gold sacred geometry) ─────────────────────────
+function drawMandala(m, now) {
+  if (m.radius < 3 && !(m.blastAlpha > 0)) return;
+  const { x: cx, y: cy, radius: r, angleA, angleB } = m;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.globalCompositeOperation = 'lighter';
+  const pulse = 0.7 + 0.25 * Math.sin(now * 0.004);
+
+  if (r > 3) {
+    // core glow
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, r);
+    g.addColorStop(0, 'rgba(80,40,0,0.7)');
+    g.addColorStop(0.6, 'rgba(140,70,0,0.25)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+
+    // outer ring w/ notches (circuit-like, distinct silhouette)
+    ctx.save(); ctx.rotate(angleA);
+    ctx.beginPath();
+    for (let i = 0; i < 48; i++) {
+      const a = i * Math.PI * 2 / 48;
+      const notch = i % 4 === 0 ? r * 1.06 : r;
+      const px = Math.cos(a) * notch, py = Math.sin(a) * notch;
+      i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.strokeStyle = `rgba(255,190,70,${pulse * 0.85})`;
+    ctx.lineWidth = 2.4;
+    ctx.shadowColor = '#ff9d00'; ctx.shadowBlur = 16; ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.restore();
+
+    // rotating hexagram layers
+    for (let layer = 0; layer < 2; layer++) {
+      const lR = r * (0.72 - layer * 0.16);
+      const lA = angleA * (1.3 + layer * 0.5) + layer * Math.PI / 6;
+      ctx.save(); ctx.rotate(lA);
+      for (let tri = 0; tri < 2; tri++) {
+        ctx.beginPath();
+        for (let i = 0; i < 3; i++) {
+          const a = tri * Math.PI + i * Math.PI * 2 / 3;
+          const px = Math.cos(a) * lR, py = Math.sin(a) * lR;
+          i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = `rgba(255,${150 + layer * 40},20,${pulse * (0.55 - layer * 0.12)})`;
+        ctx.lineWidth = 1.6 - layer * 0.4;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // concentric rings
+    for (let i = 1; i <= 5; i++) {
+      ctx.beginPath(); ctx.arc(0, 0, r * i * 0.15, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(255,170,40,${pulse * (0.4 - i * 0.05)})`;
+      ctx.lineWidth = 1; ctx.stroke();
+    }
+
+    // radial ticks (sun-ray motif)
+    ctx.save(); ctx.rotate(angleB);
+    for (let i = 0; i < 24; i++) {
+      const a = i * Math.PI * 2 / 24;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * r * 0.62, Math.sin(a) * r * 0.62);
+      ctx.lineTo(Math.cos(a) * r * 0.72, Math.sin(a) * r * 0.72);
+      ctx.strokeStyle = `rgba(255,200,90,${pulse * 0.5})`;
+      ctx.lineWidth = 1.4; ctx.stroke();
+    }
+    ctx.restore();
+
+    // core eye
+    const coreG = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 0.13);
+    coreG.addColorStop(0, 'rgba(255,240,210,0.95)');
+    coreG.addColorStop(0.5, 'rgba(255,150,20,0.6)');
+    coreG.addColorStop(1, 'rgba(120,50,0,0)');
+    ctx.fillStyle = coreG;
+    ctx.beginPath(); ctx.arc(0, 0, r * 0.13, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowColor = '#ffcf7a'; ctx.shadowBlur = 18;
+    ctx.beginPath(); ctx.arc(0, 0, r * 0.04, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.95)'; ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  ctx.restore();
+
+  // Portal blast — expanding gold shockwave ring launched outward from the palm push
+  if (m.blastAlpha > 0) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.beginPath(); ctx.arc(0, 0, m.blastRadius, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(255,180,40,${m.blastAlpha})`;
+    ctx.lineWidth = 3;
+    ctx.shadowColor = '#ffaa00'; ctx.shadowBlur = 24;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.beginPath(); ctx.arc(0, 0, m.blastRadius * 0.7, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(255,220,150,${m.blastAlpha * 0.6})`;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawSparks() {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const s of sparks) {
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.size, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,210,110,${s.life})`;
+    ctx.shadowColor = '#ffaa00'; ctx.shadowBlur = 6;
+    ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+// ───────────────────────── MediaPipe skeleton overlay ─────────────────────────
+const CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],[0,17],[17,18],[18,19],[19,20],[5,9],[9,13],[13,17]
+];
+function drawSkeleton(hands) {
+  ctx.save();
+  for (const lm of hands) {
+    ctx.globalAlpha = 0.35;
+    for (const [a, b] of CONNECTIONS) {
+      const pa = flip(lm[a]), pb = flip(lm[b]);
+      ctx.beginPath(); ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y);
+      ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 1.3; ctx.stroke();
+    }
+    ctx.globalAlpha = 0.75;
+    for (let i = 0; i < 21; i++) {
+      const p = flip(lm[i]);
+      ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff'; ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function setTag(id, on) {
+  document.getElementById(id).classList.toggle('live', !!on);
+}
+
+// ───────────────────────── Main loop ─────────────────────────
+let frames = 0, fpsClock = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  frames++;
+  if (now - fpsClock > 500) { meta.textContent = `${Math.round(frames / ((now - fpsClock) / 1000))} fps · slingring.v1`; frames = 0; fpsClock = now; }
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Vibration/shake feel for the mandala explosion moment
+  ctx.save();
+  if (screenShake > 0.01) {
+    const mag = screenShake * 14;
+    ctx.translate((Math.random() - 0.5) * mag, (Math.random() - 0.5) * mag);
+    screenShake *= 0.9;
+  } else {
+    screenShake = 0;
+  }
+
+  setTag('tagHand', handsData.length > 0);
+
+  if (handsData.length > 0) {
+    updateMandala(handsData, now);
+    updateTraces(handsData);
+    updateDust(now);
+    drawDust();
+    for (const m of mandalas) drawMandala(m, now);
+    drawTraces();
+    drawRedStreaks();
+    drawSparks();
+    drawSkeleton(handsData);
+  } else {
+    // still fade out existing effects
+    for (const m of mandalas) { m.targetRadius = 0; m.radius += (m.targetRadius - m.radius) * 0.12; }
+    mandalas = mandalas.filter(m => !m.dead && (m.radius > 1 || m.blastAlpha > 0));
+    updateDust(now);
+    drawDust();
+    for (const m of mandalas) drawMandala(m, now);
+    updateTraces([]);
+    drawTraces();
+    drawRedStreaks();
+    for (let i = sparks.length - 1; i >= 0; i--) { sparks[i].step(); if (!sparks[i].alive) sparks.splice(i, 1); }
+    drawSparks();
+    setTag('tagMandala', false);
+    setTag('tagBlast', false);
+    setTag('tagDraw', false);
+  }
+  ctx.restore();
+}
+
+// ───────────────────────── MediaPipe wiring ─────────────────────────
+document.getElementById('enter').addEventListener('click', async () => {
+  document.getElementById('enter').style.display = 'none';
+  setTimeout(() => document.getElementById('intro').classList.add('hide'), 1400);
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: 'user' } });
+    cam.srcObject = stream;
+    await cam.play();
+  } catch (err) {
+    document.getElementById('meta').textContent = 'Camera error: ' + err.message;
+    document.getElementById('intro').classList.remove('hide');
+    document.getElementById('intro').innerHTML = '<h1 style="font-size:16px;letter-spacing:2px;color:#ff8080">CAMERA ACCESS FAILED</h1><p>' + err.message + '</p>';
+    return;
+  }
+
+  const mpHands = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}` });
+  mpHands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.6 });
+  mpHands.onResults(r => { handsData = r.multiHandLandmarks || []; });
+
+  const camera = new Camera(cam, {
+    onFrame: async () => await mpHands.send({ image: cam }),
+    width: 1280, height: 720
+  });
+  camera.start();
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>
